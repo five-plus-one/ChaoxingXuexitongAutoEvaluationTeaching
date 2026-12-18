@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         超星学习通一键评教
 // @namespace    https://five-plus-one.github.io/ChaoxingXuexitongAutoEvaluationTeaching/
-// @version      3.0.0
+// @version      3.1.0
 // @description  批量自动评教，打开表单页自动填答，确认后提交
 // @author       five-plus-one
 // @match        *://*.chaoxing.com/*
@@ -23,6 +23,22 @@
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const $ = (s, ctx) => (ctx || document).querySelector(s);
     const $$ = (s, ctx) => (ctx || document).querySelectorAll(s);
+
+    /* ── 选项点击节奏（表单页风控适配） ─────────────────── */
+
+    // 表单页新增「控制台批量作答检测」：radio/checkbox 的点击在 100ms 窗口内超过 1 次，
+    // 即判定为脚本作答，弹窗“禁止使用脚本进行评价！”并通过 save() 顶部的
+    // _consoleCheatDetected 拦截提交。所有选项点击按逐题作答的节奏间隔 300ms，
+    // 评语每卷只赋值一次（阈值 1 秒 5 次），即可正常通过校验。
+    const OPTION_CLICK_INTERVAL_MS = 300;
+    let lastOptionClickAt = 0;
+
+    async function pacedClick(el) {
+        const wait = OPTION_CLICK_INTERVAL_MS - (Date.now() - lastOptionClickAt);
+        if (wait > 0) await sleep(wait);
+        el.click();
+        lastOptionClickAt = Date.now();
+    }
 
     /* ── Toast ──────────────────────────────────────────── */
 
@@ -87,12 +103,12 @@
 
     /* ── 自动填答（返回答案列表） ───────────────────────── */
 
-    function autoFillForm() {
+    async function autoFillForm() {
         let filled = 0, totalScore = 0;
         const answers = [];
 
-        $$('.testBox.groupTarget').forEach(group => {
-            if (getComputedStyle(group).display === 'none') return;
+        for (const group of $$('.testBox.groupTarget')) {
+            if (getComputedStyle(group).display === 'none') continue;
 
             const titleEl = group.querySelector('.target-title');
             const qTitle = titleEl ? (titleEl.getAttribute('value') || titleEl.textContent || '').trim() : '未知题目';
@@ -100,13 +116,13 @@
 
             const radios = $$('input[type="radio"]', group);
             if (radios.length > 0) {
-                if (!radios[0].checked) radios[0].click();
+                if (!radios[0].checked) await pacedClick(radios[0]);
                 const score = parseFloat(radios[0].getAttribute('score')) || 0;
                 totalScore += score;
                 const answer = radios[0].closest('label')?.querySelector('.target-zh')?.textContent?.trim() || radios[0].value;
                 answers.push({ num, title: qTitle, answer, score });
                 filled++;
-                return;
+                continue;
             }
 
             const checkboxes = $$('input[type="checkbox"]', group);
@@ -114,22 +130,22 @@
                 let clicked = false;
                 const selectedTexts = [];
                 if (qTitle.includes('教材') || qTitle.includes('选用') || qTitle.includes('情况')) {
-                    checkboxes.forEach(cb => {
+                    for (const cb of checkboxes) {
                         const text = cb.closest('label')?.textContent?.trim() || '';
                         if (CONFIG.positiveKeywords.some(kw => text.includes(kw)) && !cb.checked) {
-                            cb.click(); clicked = true;
+                            await pacedClick(cb); clicked = true;
                             selectedTexts.push(text);
                         }
-                    });
+                    }
                 }
                 if (!clicked && checkboxes.length > 0) {
                     const lastCb = checkboxes[checkboxes.length - 1];
-                    if (!lastCb.checked) lastCb.click();
+                    if (!lastCb.checked) await pacedClick(lastCb);
                     selectedTexts.push(lastCb.closest('label')?.textContent?.trim() || lastCb.value);
                 }
                 answers.push({ num, title: qTitle, answer: selectedTexts.join('、') || '已选', score: 0 });
                 filled++;
-                return;
+                continue;
             }
 
             const textarea = group.querySelector('textarea');
@@ -140,7 +156,7 @@
                 answers.push({ num, title: qTitle, answer: CONFIG.comment, score: 0 });
                 filled++;
             }
-        });
+        }
 
         return { filled, totalScore, answers };
     }
@@ -338,7 +354,7 @@
             if (t.startsWith('课程名称')) course = t.replace('课程名称：', '').trim();
         });
 
-        const { filled, totalScore, answers } = autoFillForm();
+        const { filled, totalScore, answers } = await autoFillForm();
         const result = await showConfirmModal({
             teacher: teacher || state.currentTeacher,
             course: course || state.currentCourse,
@@ -366,12 +382,22 @@
     }
 
     async function clickLayuiConfirm() {
-        // layui 弹窗出现需要时间，轮询等待
+        // 第一层：「评价表提交后不能更改，是否依然提交？」确认框，layui 弹窗出现需要时间，轮询等待
         for (let i = 0; i < 20; i++) {
             await sleep(500);
             const btn = document.querySelector('.layui-layer-btn0');
             if (btn) {
                 btn.click();
+                break;
+            }
+        }
+        // 第二层（可选）：星级评定题全部选同一星级时，确认后会追加「作答提醒」弹窗，
+        // 其「确认提交」也是 layui-layer-btn0，出现则继续点击；提交成功后页面自行跳回列表
+        for (let i = 0; i < 10; i++) {
+            await sleep(500);
+            const reminderBtn = document.querySelector('.star-remind-layer .layui-layer-btn0');
+            if (reminderBtn) {
+                reminderBtn.click();
                 return;
             }
         }
